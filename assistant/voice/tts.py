@@ -115,13 +115,17 @@ class SileroSpeaker(Speaker):
                 self.fallback._say(text)
             return
         if not self._stop.is_set():
-            playback.play(audio.detach().numpy(), self.RATE, self.device)
+            import numpy as np
+
+            pcm = (np.clip(audio.detach().numpy(), -1.0, 1.0) * 32767).astype("<i2", copy=False).tobytes()
+            step = self.RATE // 5 * 2  # ~200 ms interruptible chunks
+            chunks = (pcm[i:i + step] for i in range(0, len(pcm), step))
+            playback.play_chunks(chunks, self.RATE, self.device, self._stop.is_set)
 
     def stop(self) -> None:
         self._stop.set()
         self.fallback.stop()
-        if os.getenv("RP4SMART_PACAT"):
-            playback.stop()
+        playback.stop()
 
 
 class ElevenLabsSpeaker(Speaker):
@@ -270,8 +274,7 @@ class ElevenLabsSpeaker(Speaker):
     def stop(self) -> None:
         self._stop.set()
         self.fallback.stop()
-        if os.getenv("RP4SMART_PACAT"):
-            playback.stop()
+        playback.stop()
 
 
 class CommandSpeaker(Speaker):
@@ -301,14 +304,14 @@ class PrintSpeaker(Speaker):
         pass  # текст и так показывается в консоли
 
 
-def make_speaker(cfg: dict) -> Speaker:
+def make_speaker(cfg: dict, store=None) -> Speaker:
     t = cfg["tts"]
     engine = t.get("engine", "piper")
     try:
         if engine == "piper":
             return PiperSpeaker(t["piper_model"], t.get("length_scale", 1.0), t.get("output_device"))
         if engine == "silero":
-            fallback = make_speaker({**cfg, "tts": {**t, "engine": "piper"}})
+            fallback = make_speaker({**cfg, "tts": {**t, "engine": "piper"}}, store=store)
             try:
                 return SileroSpeaker(t["silero"], t.get("output_device"), fallback)
             except Exception as e:
@@ -317,11 +320,12 @@ def make_speaker(cfg: dict) -> Speaker:
         if engine == "elevenlabs":
             eleven = t["elevenlabs"]
             fallback_engine = "silero" if eleven.get("fallback_engine") == "silero" else "piper"
-            fallback = make_speaker({**cfg, "tts": {**t, "engine": fallback_engine}})
+            fallback = make_speaker({**cfg, "tts": {**t, "engine": fallback_engine}}, store=store)
             try:
-                from ..store import Store
+                if store is None:
+                    from ..store import Store
 
-                store = Store(resolve_path(cfg["cache"]["db_path"]))
+                    store = Store(resolve_path(cfg["cache"]["db_path"]))
                 return ElevenLabsSpeaker({**eleven, "output_device": t.get("output_device")}, store, fallback)
             except Exception as e:
                 log.warning("ElevenLabs недоступен (%s), использую запасной голос", e)

@@ -51,7 +51,7 @@ class Utterance:
             return b""
         start = self.word_spans[0][1]
         end = self.word_spans[words - 1][2]
-        if not start < end <= start + 3 * rate:
+        if not start < end <= start + 3 * rate * 2:
             return b""
         pad = 2 * round(rate * 0.12)
         next_word = self.word_spans[words][1] if words < len(self.word_spans) else len(self.audio)
@@ -152,7 +152,7 @@ class StopDetector:
     """
 
     WINDOW = 1.5        # секунд звука для проверки
-    MIN_INTERVAL = 0.5  # не чаще — бережём процессор Pi
+    MIN_INTERVAL = 0.8  # не чаще — бережём процессор Pi 4
 
     def __init__(self, model, rate: int, words: list[str], verify=None, *, phrases_only: bool = False):
         from vosk import KaldiRecognizer
@@ -208,7 +208,7 @@ class StopDetector:
         try:
             verified = self.verify(bytes(self._audio))
             if self.phrases_only:
-                return candidate if normalize(verified) == candidate else None
+                return candidate if candidate in normalize(verified) else None
             if is_wake:
                 return candidate if wake_prefix(verified, [candidate]) else None
             return candidate if self._match(verified) == candidate else None
@@ -254,6 +254,7 @@ class Listener:
         self._allow_acoustic_wake = None
         self._stop_listening = False
         self._generation = 0
+        self.music_active = True
 
     def enable_porcupine(self, detector: PorcupineWake, allow_activation) -> None:
         self.wake = detector
@@ -277,7 +278,7 @@ class Listener:
         self._stop_detector = StopDetector(self.model, self.rate, words, verify)
         if addressed_stop:
             self._addressed_stop = StopDetector(self.model, self.rate, addressed_stop, verify, phrases_only=True)
-        self._stop_q = queue.Queue(maxsize=100)
+        self._stop_q = queue.Queue(maxsize=12)
         self._on_stop_word = on_word
         threading.Thread(target=self._stop_loop, daemon=True).start()
 
@@ -311,7 +312,17 @@ class Listener:
                 if saved is not None:
                     saved.append((data, captured_at))
                 if self._stop_listening:
-                    self._stop_q.put_nowait((self._generation, data))
+                    try:
+                        self._stop_q.put_nowait((self._generation, data))
+                    except queue.Full:
+                        try:
+                            self._stop_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self._stop_q.put_nowait((self._generation, data))
+                        except queue.Full:
+                            pass
             except queue.Full:
                 pass
 
@@ -362,7 +373,7 @@ class Listener:
 
     def process(self, data: bytes, now: float) -> Utterance | None:
         """Один кусок звука с микрофона → готовая фраза или None. Отдельно от микрофона, чтобы проверять на записях."""
-        if self._addressed_stop and (command := self._addressed_stop.feed(data)):
+        if self.music_active and self._addressed_stop and (command := self._addressed_stop.feed(data)):
             self.unmute()
             return Utterance(command, b"", now, ended=now)
         self._bytes_seen += len(data)
@@ -414,13 +425,17 @@ class Listener:
         """Отдаёт распознанные фразы; раз в `tick` секунд — None, чтобы вызывающий код мог проверить таймауты."""
         with closing(self.wake) if self.wake else nullcontext(), \
                 audio.capture(self.rate, self.blocksize, self.device, self._callback) as process:
-            last_tick = time.monotonic()
+            last_tick = last_frame = time.monotonic()
             while True:
                 try:
                     data, captured_at = self._q.get(timeout=tick)
+                    last_frame = time.monotonic()
                 except queue.Empty:
-                    if process is not None and process.poll() is not None:
-                        raise RuntimeError(f"Поток микрофона PulseAudio завершился, код {process.returncode}")
+                    if process is not None:
+                        if process.poll() is not None:
+                            raise RuntimeError(f"Поток микрофона PulseAudio завершился, код {process.returncode}")
+                        if not self.muted and time.monotonic() - last_frame > 8.0:
+                            raise RuntimeError("Поток микрофона PulseAudio завис (>8 с без данных)")
                     yield None
                     last_tick = time.monotonic()
                     continue

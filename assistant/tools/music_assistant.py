@@ -138,7 +138,7 @@ class MusicAssistant:
         def check_queue():
             try:
                 queue = self._call("player_queues/get", {"queue_id": self.player_id}, (0.5, 1))
-                if isinstance(queue, dict) and queue.get("state") == "idle":
+                if isinstance(queue, dict) and queue.get("state") != "playing":
                     with self._playback_lock:
                         if self._check_playback_at == next_check and self._playback_until == float("inf"):
                             self._playback_until = time.monotonic() + 1
@@ -190,12 +190,14 @@ class MusicAssistant:
                 return f"Не нашла трек «{query}». Назови исполнителя и название.", False
             with self._playback_lock:
                 check_cancelled()
-                # The player can start even when the response is lost.
+                try:
+                    self._call("player_queues/play_media", {
+                        "queue_id": self.player_id, "media": track["uri"], "option": "replace",
+                    }, (2, 8))
+                except Exception:
+                    self._playback_until = 0.0
+                    raise
                 self._playback_until = float("inf")
-                self._check_playback_at = time.monotonic() + 3
-                self._call("player_queues/play_media", {
-                    "queue_id": self.player_id, "media": track["uri"], "option": "replace",
-                }, (2, 8))
                 self._check_playback_at = time.monotonic() + 3
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             log.warning("Не удалось запустить трек через Music Assistant (%s)", type(exc).__name__)

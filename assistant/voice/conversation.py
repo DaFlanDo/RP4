@@ -31,7 +31,7 @@ class Decision:
 
 
 _WAKE_FILLERS = ("эй", "скажи", "слушай")
-_WAKE_DISTRACTORS = {"марина", "полина", "машина", "малину", "малины", "малиновое"}
+_WAKE_DISTRACTORS = {"машина", "малину", "малины", "малиновое"}
 
 
 def wake_prefix(text: str, wake_words: list[str]):
@@ -50,10 +50,12 @@ def uncertain_wake_words(text: str, wake_words: list[str]) -> int:
     if index >= len(words):
         return 0
     word = words[index]
-    if word in _WAKE_DISTRACTORS:
+    if word in _WAKE_DISTRACTORS or len(word) < 4:
         return 0
-    return index + 1 if any(len(name) >= 5 and word[:2] == name[:2] and ratio(word, name) >= 75
-                            for name in wake_words) else 0
+    return index + 1 if any(
+        len(name) >= 5 and (ratio(word, name) >= 70 or (word[-3:] == name[-3:] and ratio(word, name) >= 65))
+        for name in wake_words
+    ) else 0
 
 
 class Conversation:

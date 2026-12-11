@@ -25,9 +25,10 @@ _playback_lock = threading.Lock()
 
 
 def _pulse_command(mode: str, rate: int, channels: int = 1) -> list[str]:
+    latency = 120 if mode == "record" else 100
     return [
         os.environ["RP4SMART_PACAT"], f"--{mode}", "--raw", "--format=s16le",
-        f"--channels={channels}", f"--rate={rate}", "--latency-msec=70",
+        f"--channels={channels}", f"--rate={rate}", f"--latency-msec={latency}",
     ]
 
 
@@ -43,8 +44,11 @@ def capture(rate: int, blocksize: int, device, callback):
 
     with subprocess.Popen(_pulse_command("record", rate), stdout=subprocess.PIPE) as process:
         def pump():
-            while data := process.stdout.read(blocksize * 2):
-                callback(data, len(data) // 2, None, None)
+            try:
+                while data := process.stdout.read(blocksize * 2):
+                    callback(data, len(data) // 2, None, None)
+            except (OSError, ValueError):
+                pass
 
         worker = threading.Thread(target=pump, daemon=True)
         worker.start()
@@ -52,7 +56,18 @@ def capture(rate: int, blocksize: int, device, callback):
             yield process
         finally:
             process.terminate()
-            worker.join()
+            try:
+                if process.stdout is not None:
+                    process.stdout.close()
+            except OSError:
+                pass
+            worker.join(timeout=2.0)
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 def _play_pulse(chunks, rate: int, stopped=None, *, channels: int = 1, media: bool = False,

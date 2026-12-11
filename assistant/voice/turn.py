@@ -41,24 +41,25 @@ def _mel_filters() -> np.ndarray:
     return weights
 
 
-_MEL = _mel_filters()
-_WINDOW = np.hanning(N_FFT + 1)[:-1]
+_MEL = _mel_filters().astype(np.float32)
+_WINDOW = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
 
 
 def features(audio: np.ndarray) -> np.ndarray:
     """Лог-мел спектрограмма 80×800 для последних 8 секунд (короткий звук дополняется тишиной в начале)."""
-    audio = np.asarray(audio, dtype=np.float64)
+    audio = np.asarray(audio, dtype=np.float32)
     n = SECONDS * RATE
     audio = audio[-n:]
-    audio = (audio - audio.mean()) / np.sqrt(audio.var() + 1e-7)  # do_normalize у Whisper
-    audio = np.concatenate([np.zeros(n - len(audio)), audio])
+    audio = (audio - audio.mean()) / np.sqrt(audio.var() + np.float32(1e-7))  # do_normalize у Whisper
+    if len(audio) < n:
+        audio = np.concatenate([np.zeros(n - len(audio), dtype=np.float32), audio])
     padded = np.pad(audio, N_FFT // 2, mode="reflect")
     frames = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP]
-    power = np.abs(np.fft.rfft(frames * _WINDOW, axis=1)) ** 2
+    power = (np.abs(np.fft.rfft(frames * _WINDOW, axis=1)) ** 2).astype(np.float32, copy=False)
     mel = _MEL @ power[:-1].T
-    log = np.log10(np.maximum(mel, 1e-10))
-    log = np.maximum(log, log.max() - 8.0)
-    return ((log + 4.0) / 4.0).astype(np.float32)
+    log = np.log10(np.maximum(mel, np.float32(1e-10)))
+    log = np.maximum(log, log.max() - np.float32(8.0))
+    return ((log + np.float32(4.0)) / np.float32(4.0)).astype(np.float32, copy=False)
 
 
 class TurnDetector:
@@ -79,6 +80,6 @@ class TurnDetector:
 
     def probability(self, pcm16: bytes | np.ndarray) -> float:
         audio = np.frombuffer(pcm16, dtype=np.int16) if isinstance(pcm16, (bytes, bytearray)) else pcm16
-        x = features(audio.astype(np.float64) / 32768.0)[None]
+        x = features(audio.astype(np.float32) / np.float32(32768.0))[None]
         with self._lock:
             return float(self._session.run(None, {"input_features": x})[0][0][0])

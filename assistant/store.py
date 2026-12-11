@@ -47,7 +47,10 @@ class Usage:
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL;")
+        self._db.execute("PRAGMA synchronous=NORMAL;")
+        self._db.execute("PRAGMA busy_timeout=10000;")
         self._db.executescript(_SCHEMA)
         self._lock = threading.Lock()
 

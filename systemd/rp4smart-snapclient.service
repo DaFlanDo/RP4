@@ -1,11 +1,12 @@
 [Unit]
 Description=RP4SMART Music Assistant player
-Wants=rp4smart-audio.service
+Requires=rp4smart-audio.service
+PartOf=rp4smart-audio.service
 After=rp4smart-audio.service
 
 [Service]
 Environment=PULSE_SERVER=unix:%t/rp4smart-audio/native
-Environment=PULSE_SINK=rp4smart_raw_speaker
+Environment=PULSE_SINK=rp4smart_aec_speaker
 ExecStart=/usr/bin/snapclient --host 127.0.0.1 --player pulse
 Restart=on-failure
 RestartSec=3

@@ -36,23 +36,23 @@ stt:
   model_path: "models/vosk-model-small-ru-0.22"
   # GigaAM точно расшифровывает саму команду, без интернета. null — только Vosk.
   command_model: "models/sherpa-onnx-nemo-ctc-giga-am-v3-russian-2025-12-16"
-  command_threads: 3        # на Pi 4 оставляем одно ядро Vosk'у и системе
+  command_threads: 2        # на Pi 4 оставляем запас ядер под PulseAudio WebRTC AEC, Vosk и Docker
   wake_recovery: true       # перепроверять неуверенное обращение локально через GigaAM
   # Облачное распознавание команды — ElevenLabs Scribe (ключ ELEVEN_LABS_API_KEY с доступом Speech to Text).
   # Точнее GigaAM на английских названиях, ~$0.0003 за команду, но +0,7–1,5 с. null — только GigaAM, без интернета.
   cloud: "elevenlabs"
   cloud_model: "scribe_v3"
-  cloud_timeout_seconds: 3   # не ответил — команду расшифровывает GigaAM
+  cloud_timeout_seconds: 2.5 # не ответил — команду расшифровывает GigaAM
   cloud_keyterms: []         # редкие слова-подсказки, например ["PlayStation", "ChatGPT"]; +$0.05 за час
   # Закончена ли мысль, решает модель Smart Turn по интонации (8 МБ, офлайн). null — фиксированная пауза.
   turn_model: "models/smart-turn/smart-turn-v3.2-cpu.onnx"
   # Паузы сверх ~0,5 с, которые ждёт сам Vosk:
-  complete_pause_seconds: 0.9     # запас тишины после обращения или законченной мысли
-  unfinished_pause_seconds: 3.0   # «поставь будильник на…», «эээ» — ждём продолжения
-  end_pause_seconds: 1.0          # если модели нет
+  complete_pause_seconds: 0.55    # запас тишины после обращения или законченной мысли
+  unfinished_pause_seconds: 2.0   # «поставь будильник на…», «эээ» — ждём продолжения
+  end_pause_seconds: 0.9          # если модели нет
   sample_rate: 16000
   input_device: null        # null = устройство по умолчанию, или номер/имя из `python -m sounddevice`
-  echo_cancelled: false     # true, когда микрофон и колонки подключены через WebRTC AEC
+  echo_cancelled: true      # true, когда микрофон и колонки подключены через WebRTC AEC (systemd/audio/pulse.pa)
 
 tts:
   engine: "elevenlabs"      # silero | elevenlabs | piper | say (macOS) | espeak | print

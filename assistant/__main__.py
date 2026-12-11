@@ -56,19 +56,17 @@ def main() -> None:
 
     ui.status("Загружаю модели…")
 
-    def load_speaker():
-        speaker = make_speaker(cfg)
+    speak_lock = threading.RLock()
+    hooks: dict = {}
+
+    def load_speaker(store):
+        speaker = make_speaker(cfg, store=store)
         if cfg["assistant"].get("thinking_phrases", True):
             from .voice.waiting import ALL_PHRASES
-
             threading.Thread(target=speaker.prefetch, args=(ALL_PHRASES,), daemon=True).start()
         return speaker
 
     with ThreadPoolExecutor(max_workers=1) as startup:
-        speaker_ready = startup.submit(load_speaker)
-        speak_lock = threading.RLock()
-        hooks: dict = {}
-
         def notify(text: str) -> None:
             from .voice import sounds
 
@@ -84,6 +82,7 @@ def main() -> None:
                         hooks["unmute"]()
 
         assistant = Assistant(cfg, notify=notify)
+        speaker_ready = startup.submit(load_speaker, assistant.store)
         ui.banner(cfg["assistant"]["name"], "текст" if args.text else "голос")
         try:
             if args.text:
@@ -306,12 +305,23 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
         except Interrupted:
             return None
 
+    def play_cue(kind: str) -> None:
+        if echo_cancelled:
+            sounds.play(kind, out_dev)
+            return
+        listener.mute(listen_for_stop=False)
+        try:
+            sounds.play(kind, out_dev)
+        finally:
+            listener.unmute()
+
     ui.status(f"🎙  Слушаю. Скажите «{wake_words[0]}, …»" + (" Перебить: «стоп»." if a.get("barge_in", True) else ""), "bold green")
     started, warned = time.monotonic(), False
     for utterance in listener.utterances():
         now = time.monotonic()
         music.refresh_playback(now)
         music_in_capture = music.playback_overlaps(utterance.started if utterance else now)
+        listener.music_active = music_in_capture
         if music_in_capture:
             conv.end_chat()
             if utterance and not wake_prefix(utterance.text, wake_words):
@@ -323,7 +333,7 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
                 warned = True
                 ui.status("⚠ С микрофона идёт тишина. На Mac разрешите доступ: Настройки → Конфиденциальность → Микрофон.", "bold yellow")
             if not listener.speaking and conv.expired(now):  # пока человек говорит, окно не закрываем
-                sounds.play("sleep", out_dev)
+                play_cue("sleep")
                 ui.status(f"💤 Жду «{wake_words[0]}»")
             continue
         pending = conv.clarification
@@ -358,7 +368,7 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
             report_detection("Vosk")
         if decision.kind == "ignore":
             if was_chatting and not conv.chat_until:
-                sounds.play("sleep", out_dev)
+                play_cue("sleep")
             continue
         if decision.kind == "stop":
             session = None
@@ -369,7 +379,7 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
             conv.answered(now, pending)
             continue
         if decision.kind == "wake":
-            sounds.play("wake", out_dev)
+            play_cue("wake")
             ui.status("…слушаю команду")
             continue
         if decision.kind == "reset" or session is None:
@@ -378,7 +388,7 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
         continuation = pending if decision.kind == "answer" else None
         timings = VoiceTimings(endpoint_ms=round((now - utterance.ended) * 1000) if utterance.ended else None)
         with speak_lock:
-            barge = (BargeIn(speaker, wake_words, on_wake=listener.keep_interruption if echo_cancelled else None)
+            barge = (BargeIn(speaker, wake_words, on_wake=getattr(listener, "keep_interruption", None) if echo_cancelled else None)
                      if a.get("barge_in", True) else None)
             listener.mute(barge.heard if barge else None)
             try:
@@ -417,9 +427,9 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
             was_chatting = bool(conv.chat_until)
             conv.answered(finished_at, reply.clarification if reply else None)
             if opened and decision.kind != "chat":
-                sounds.play("wake", out_dev)
+                play_cue("wake")
             if was_chatting and not conv.chat_until and conv.clarification is None:
-                sounds.play("sleep", out_dev)
+                play_cue("sleep")
         if reply and a.get("transcript_days", 0) > 0:
             ui.reply(reply)
         try:

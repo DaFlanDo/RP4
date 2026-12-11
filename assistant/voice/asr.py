@@ -64,7 +64,7 @@ class ScribeRecognizer:
                 raise ValueError("нет ELEVEN_LABS_API_KEY в .env")
             proxy = os.environ.get("ELEVENLABS_PROXY_URL") or None
             client = ElevenLabs(api_key=key, httpx_client=httpx.Client(
-                timeout=httpx.Timeout(6, connect=3 if proxy else 2), proxy=proxy, trust_env=proxy is None,
+                timeout=httpx.Timeout(4.0, connect=2.5 if proxy else 2.0), proxy=proxy, trust_env=proxy is None,
             ))
         self.client = client
 
@@ -96,23 +96,34 @@ class HybridRecognizer:
         self.fallback = fallback
         self.timeout = timeout
         self.last_source = ""
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="stt")
+        self._failures = 0
+        self._skip_until = 0.0
 
     def transcribe(self, pcm: bytes) -> str:
         return self.transcribe_with_model(pcm)[0]
 
     def transcribe_with_model(self, pcm: bytes) -> tuple[str, str]:
-        future = self._pool.submit(self.primary.transcribe, pcm)
-        try:
-            text = future.result(timeout=self.timeout)
-            if text:
-                self.last_source = "Scribe"
-                return text, getattr(self.primary, "model_label", "ElevenLabs Scribe")
-        except FutureTimeout:
-            future.cancel()
-            log.warning("Облачное распознавание не ответило за %.0f с", self.timeout)
-        except Exception as e:
-            log.warning("Облачное распознавание недоступно (%s)", e)
+        now = time.monotonic()
+        if self.fallback is None or now >= self._skip_until:
+            future = self._pool.submit(self.primary.transcribe, pcm)
+            try:
+                text = future.result(timeout=self.timeout)
+                self._failures = 0
+                if text:
+                    self.last_source = "Scribe"
+                    return text, getattr(self.primary, "model_label", "ElevenLabs Scribe")
+            except FutureTimeout:
+                future.cancel()
+                self._failures += 1
+                if self._failures >= 2 and self.fallback is not None:
+                    self._skip_until = time.monotonic() + 60.0
+                log.warning("Облачное распознавание не ответило за %.1f с", self.timeout)
+            except Exception as e:
+                self._failures += 1
+                if self._failures >= 2 and self.fallback is not None:
+                    self._skip_until = time.monotonic() + 60.0
+                log.warning("Облачное распознавание недоступно (%s)", e)
         if self.fallback is None:
             raise RuntimeError("нет запасного распознавания")
         self.last_source = "GigaAM"

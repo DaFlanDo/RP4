@@ -13,8 +13,9 @@ module.exports = {
       autorestart: true,
       restart_delay: 4000,
       kill_timeout: 8000,
-      out_file: "/dev/null",
-      error_file: "/dev/null",
+      merge_logs: true,
+      out_file: path.join(__dirname, "data", "rp4smart.out.log"),
+      error_file: path.join(__dirname, "data", "rp4smart.err.log"),
     },
   ],
 };

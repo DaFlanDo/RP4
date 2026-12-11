@@ -1652,7 +1652,7 @@ def test_tentative_wake_needs_confirmation_and_fresh_command(make, monkeypatch):
         def __init__(self, *args, **kw):
             pass
 
-        def mute(self, *args):
+        def mute(self, *args, **kw):
             pass
 
         def unmute(self):
@@ -1661,10 +1661,10 @@ def test_tentative_wake_needs_confirmation_and_fresh_command(make, monkeypatch):
         def utterances(self):
             def phrase(word, pcm):
                 transcript = word + " включи свет"
-                assert bool(self.wake_gate(transcript)) == (word != "марина")
+                assert bool(self.wake_gate(transcript)) == (word != "машина")
                 return Utterance(transcript, pcm + b"others", time.monotonic(),
                                  ((word, 0, 4), ("включи", 4, 8), ("свет", 8, 10)))
-            yield phrase("марина", b"nope")
+            yield phrase("машина", b"nope")
             yield phrase("малинина", b"mike")
             yield Utterance("который час", b"", time.monotonic())
 

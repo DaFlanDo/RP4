@@ -1,5 +1,8 @@
 [Unit]
 Description=RP4SMART voice assistant via PM2
+Requires=rp4smart-audio.service
+PartOf=rp4smart-audio.service
+After=rp4smart-audio.service
 
 [Service]
 Type=exec
@@ -10,8 +13,12 @@ Environment=PM2_HOME=%t/rp4smart-pm2
 Environment=PATH=%h/RP4SMART/.platform/node/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 Environment=LC_ALL=C.UTF-8
-Environment=ALSA_CONFIG_PATH=%h/RP4SMART/.platform/asound.conf
-Environment=LD_LIBRARY_PATH=%h/RP4SMART/.platform/usr/lib/aarch64-linux-gnu
+Environment=ALSA_CONFIG_PATH=%h/RP4SMART/systemd/audio/asound.conf
+Environment=LD_LIBRARY_PATH=%h/RP4SMART/.platform/usr/lib/aarch64-linux-gnu:%h/RP4SMART/.platform/rp4smart-audio/usr/lib/aarch64-linux-gnu:%h/RP4SMART/.platform/rp4smart-audio/usr/lib/aarch64-linux-gnu/pulseaudio
+Environment=RP4SMART_PACAT=%h/RP4SMART/.platform/rp4smart-audio/usr/bin/pacat
+Environment=PULSE_SERVER=unix:%t/rp4smart-audio/native
+Environment=PULSE_SOURCE=rp4smart_aec_mic
+Environment=PULSE_SINK=rp4smart_aec_speaker
 ExecStart=%h/RP4SMART/.platform/pm2/node_modules/.bin/pm2-runtime start %h/RP4SMART/ecosystem.config.js --raw
 UMask=0077
 Restart=always
