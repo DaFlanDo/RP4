@@ -1,0 +1,5 @@
+load-module module-native-protocol-unix auth-anonymous=1
+load-module module-alsa-sink device=rp4smart_raw_speaker sink_name=rp4smart_raw_speaker rate=48000 channels=1 tsched=0
+load-module module-alsa-source device=rp4smart_raw_mic source_name=rp4smart_raw_mic rate=16000 channels=1 tsched=0
+set-default-source rp4smart_raw_mic
+set-default-sink rp4smart_raw_speaker

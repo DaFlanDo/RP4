@@ -1,0 +1,147 @@
+# Скопируйте в config.yaml и поправьте под себя.
+# Ключ API кладётся в .env (ANTHROPIC_API_KEY=...), не сюда.
+
+assistant:
+  name: "Малина"
+  # Слова, на которые ассистент просыпается (как их распознаёт Vosk, в нижнем регистре)
+  wake_words: ["малина"]
+  followup_seconds: 0         # время начать новую команду без имени после ответа, например 6
+  # Время на ответ на уточнение:
+  clarification_seconds: 12
+  chat_pause_seconds: 35       # пауза после ответа в режиме «давай поговорим»
+  chat_max_seconds: 1800        # длительность одного включения режима разговора
+  voice_context_seconds: 600   # срок памяти текущей темы после последней реплики
+  voice_history_exchanges: 12  # недавних обменов, которые передаются модели целиком
+  voice_history_archive: 80    # буфер текущей темы в ОЗУ для поиска более ранних реплик
+  transcript_days: 0        # хранение текста принятых запросов в журнале SQLite; 0 — выключено
+  # Перебивание: во время ответа «стоп» или «хватит» — замолчать, «малина» — замолчать и слушать.
+  # Лучше всего со спикерфоном с подавлением эха: иначе микрофон хуже слышит вас поверх динамика.
+  barge_in: true
+  # Пока модель думает: через столько секунд — тихие колокольчики, каждые 3 с новые (0 — без сигналов)
+  thinking_cue_seconds: 1.5
+  # Фразы-подхваты: «Сейчас поищу» сразу для поиска, «Секунду» после 4 с, «Почти готово» после 12 с
+  thinking_phrases: true
+  # Город по умолчанию для погоды
+  city: "Москва"
+  timezone: "Europe/Moscow"
+
+stt:
+  wake:
+    mode: "vosk"             # vosk | compare | porcupine
+    keyword_path: "models/porcupine/malina.ppn"
+    model_path: "models/porcupine/porcupine_params_ru.pv"
+    sensitivity: 0.5
+  # Папка с моделью Vosk (scripts/download_models.sh скачает её)
+  # Vosk слушает постоянно и ловит слово-обращение; он лёгкий, но ошибается чаще
+  model_path: "models/vosk-model-small-ru-0.22"
+  # GigaAM точно расшифровывает саму команду, без интернета. null — только Vosk.
+  command_model: "models/sherpa-onnx-nemo-ctc-giga-am-v3-russian-2025-12-16"
+  command_threads: 3        # на Pi 4 оставляем одно ядро Vosk'у и системе
+  wake_recovery: true       # перепроверять неуверенное обращение локально через GigaAM
+  # Облачное распознавание команды — ElevenLabs Scribe (ключ ELEVEN_LABS_API_KEY с доступом Speech to Text).
+  # Точнее GigaAM на английских названиях, ~$0.0003 за команду, но +0,7–1,5 с. null — только GigaAM, без интернета.
+  cloud: "elevenlabs"
+  cloud_model: "scribe_v3"
+  cloud_timeout_seconds: 3   # не ответил — команду расшифровывает GigaAM
+  cloud_keyterms: []         # редкие слова-подсказки, например ["PlayStation", "ChatGPT"]; +$0.05 за час
+  # Закончена ли мысль, решает модель Smart Turn по интонации (8 МБ, офлайн). null — фиксированная пауза.
+  turn_model: "models/smart-turn/smart-turn-v3.2-cpu.onnx"
+  # Паузы сверх ~0,5 с, которые ждёт сам Vosk:
+  complete_pause_seconds: 0.9     # запас тишины после обращения или законченной мысли
+  unfinished_pause_seconds: 3.0   # «поставь будильник на…», «эээ» — ждём продолжения
+  end_pause_seconds: 1.0          # если модели нет
+  sample_rate: 16000
+  input_device: null        # null = устройство по умолчанию, или номер/имя из `python -m sounddevice`
+  echo_cancelled: false     # true, когда микрофон и колонки подключены через WebRTC AEC
+
+tts:
+  engine: "elevenlabs"      # silero | elevenlabs | piper | say (macOS) | espeak | print
+  silero:
+    # Локальный русский голос, требуется CPU-версия PyTorch и модель Silero.
+    model: "models/silero/v5_6_ru.pt"
+    speaker: "xenia"
+    threads: 2
+  elevenlabs:
+    # Ключ — ELEVEN_LABS_API_KEY в .env. Русские голоса из библиотеки требуют платного тарифа.
+    voice_id: "xyu8HSCv1JYrhLx4m8UG"   # Ariana — Energetic and Inspiring (прежний: t6lBrEl93uCiLR1Lgm8v, Alisa)
+    fallback_engine: "piper"  # piper | silero
+    model_id: "eleven_v4_turbo"        # 0,2 кредита за символ, первый звук ~0,2 с (первый запрос к голосу до ~10 с)
+    # Замер: 0,2 кредита за символ. 150 000 символов = 30 000 кредитов из 40 000 тарифа.
+    monthly_char_limit: 150000         # после него говорит Piper (0 — без лимита)
+    cache_dir: "data/tts_cache"        # готовые фразы повторно не оплачиваются
+  piper_model: "models/piper/ru_RU-irina-medium.onnx"
+  length_scale: 1.0         # >1 медленнее, <1 быстрее
+  output_device: null
+  mixer_control: "Master"   # для громкости через amixer (иногда "PCM" или "Speaker")
+
+zigbee:
+  # 127.0.0.1 для локального Mosquitto. Нужна команда mosquitto_sub.
+  host: null
+  base_topic: "zigbee2mqtt"
+  # Имя комнатного датчика в Zigbee2MQTT. Его состояние должно публиковаться с retain.
+  temperature_sensor: null
+
+home_assistant:
+  # Для локальной установки http://127.0.0.1:8123, токен HOME_ASSISTANT_TOKEN в .env.
+  url: null
+  # Необязательно. Если не задано, ищем лампы Home Assistant по имени.
+  light_entity: null
+  temperature_entity: null
+
+music_assistant:
+  url: null                 # например, http://127.0.0.1:8095 на Pi
+  player_id: null           # ID плеера из Settings → Players
+  providers: []             # пустой список ищет по всем подключённым каталогам
+  search_aliases:
+    кизару: "kizaru"
+    дежа вю: "дежавю"
+
+cache:
+  db_path: "data/assistant.db"
+  answer_ttl_hours: 168     # сколько хранить ответы LLM на «вечные» вопросы
+  weather_ttl_minutes: 15
+  currency_ttl_minutes: 180
+
+llm:
+  # Адрес API в формате Anthropic (без /v1). null — напрямую в Anthropic, тогда поменяйте и prices ниже.
+  base_url: "https://api.impact-relay.com"
+  # Слои моделей: обычные вопросы → сложные и поиск → эксперт по просьбе
+  tiers:
+    fast:
+      # Sonnet отвечает быстрее Haiku (~2,5 с против ~3,4 с), но примерно в 30 раз дороже.
+      # Дешевле: model "claude-haiku-5-5" и строка thinking: "disabled".
+      model: "claude-sonnet-5-5"
+      effort: "low"
+      max_tokens: 1024
+      timeout_seconds: 20     # ждём ответ столько, потом один повтор и честная ошибка
+    smart:
+      model: "claude-sonnet-5-5"
+      effort: "low"
+      max_tokens: 2048
+      timeout_seconds: 40
+    expert:
+      model: "claude-opus-5-5"
+      effort: "medium"
+      max_tokens: 4096
+      timeout_seconds: 60
+  # Цены $ за 1М токенов [вход, выход, чтение кэша, запись кэша] — для подсчёта расходов.
+  # Сейчас тарифы Impact Relay (запись кэша — на 5 минут).
+  prices:
+    claude-haiku-5-5: [0.015, 0.075, 0.0012, 0.015]
+    claude-sonnet-5-5: [0.20, 2.00, 0.024, 0.30]
+    claude-opus-5-5: [0.40, 3.50, 0.04, 0.88]
+  # Серверный fallback при отказе модели (для Sonnet/Opus)
+  fallbacks: true
+  # Поиск в интернете. Бэкенды:
+  #   anthropic — серверный поиск через провайдера: надёжнее, 15–20 с на ответ, только Sonnet/Opus.
+  #   ddgs — выполняем сами, бесплатно, без ключа, доступен и Haiku, но результат нестабилен.
+  web_search: true
+  web_search_backend: "anthropic"
+  web_search_max_uses: 2      # только для anthropic: максимум поисков на один вопрос
+  web_search_country: "RU"    # только для anthropic: местная выдача; null — без привязки
+  # Сколько последних реплик держать в контексте и через сколько секунд тишины начинать новый диалог
+  history_turns: 6
+  history_ttl_seconds: 180
+  # После превышения — только дешёвая модель; после жёсткого лимита — LLM отключается до завтра
+  daily_budget_usd: 0.30
+  hard_daily_limit_usd: 1.00

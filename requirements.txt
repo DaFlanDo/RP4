@@ -1,0 +1,9 @@
+# Ядро: роутер, кэш, инструменты, Claude
+anthropic>=2.3,<3
+requests>=2.31
+pyyaml>=6.0
+python-dotenv>=1.0
+rich>=13.7
+num2words>=0.5.13
+rapidfuzz>=3.6
+ddgs>=9.0

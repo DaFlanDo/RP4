@@ -1,0 +1,17 @@
+[Unit]
+Description=RP4SMART voice assistant (Claude)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+WorkingDirectory=__PROJECT__
+ExecStart=__PROJECT__/.venv/bin/python -m assistant
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+# доступ к звуковым устройствам
+SupplementaryGroups=audio
+
+[Install]
+WantedBy=multi-user.target

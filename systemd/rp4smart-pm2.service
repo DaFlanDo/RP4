@@ -1,0 +1,23 @@
+[Unit]
+Description=RP4SMART voice assistant via PM2
+
+[Service]
+Type=exec
+WorkingDirectory=%h/RP4SMART
+RuntimeDirectory=rp4smart-pm2
+RuntimeDirectoryMode=0700
+Environment=PM2_HOME=%t/rp4smart-pm2
+Environment=PATH=%h/RP4SMART/.platform/node/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+Environment=ALSA_CONFIG_PATH=%h/RP4SMART/.platform/asound.conf
+Environment=LD_LIBRARY_PATH=%h/RP4SMART/.platform/usr/lib/aarch64-linux-gnu
+ExecStart=%h/RP4SMART/.platform/pm2/node_modules/.bin/pm2-runtime start %h/RP4SMART/ecosystem.config.js --raw
+UMask=0077
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

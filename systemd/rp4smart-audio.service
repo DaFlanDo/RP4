@@ -1,0 +1,15 @@
+[Unit]
+Description=RP4SMART private PulseAudio
+
+[Service]
+Type=exec
+WorkingDirectory=%h/RP4SMART
+RuntimeDirectory=rp4smart-audio
+RuntimeDirectoryMode=0700
+Environment=PULSE_RUNTIME_PATH=%t/rp4smart-audio
+Environment=ALSA_CONFIG_PATH=%h/RP4SMART/systemd/audio/asound.conf
+Environment=LD_LIBRARY_PATH=%h/RP4SMART/.platform/rp4smart-audio/usr/lib/aarch64-linux-gnu:%h/RP4SMART/.platform/rp4smart-audio/usr/lib/aarch64-linux-gnu/pulseaudio:%h/RP4SMART/.platform/rp4smart-audio/usr/lib/pulse-17.0+dfsg1/modules
+ExecStart=%h/RP4SMART/.platform/rp4smart-audio/usr/bin/pulseaudio --daemonize=no --use-pid-file=no --exit-idle-time=-1 --realtime=no --high-priority=no --log-target=stderr --dl-search-path=%h/RP4SMART/.platform/rp4smart-audio/usr/lib/pulse-17.0+dfsg1/modules --fail=yes -n -F %h/RP4SMART/systemd/audio/pulse.pa
+UMask=0077
+Restart=on-failure
+RestartSec=3

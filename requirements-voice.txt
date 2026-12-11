@@ -1,0 +1,9 @@
+# Голос: микрофон, распознавание, синтез
+-r requirements.txt
+vosk>=0.3.44
+sherpa-onnx>=2.0,<3
+onnxruntime>=1.18
+sounddevice>=0.4.6
+numpy>=1.26
+piper-tts>=1.3
+elevenlabs>=2.75,<3
