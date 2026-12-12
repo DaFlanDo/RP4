@@ -67,7 +67,7 @@ def words_to_digits(text: str) -> str:
     return " ".join(out)
 
 
-_PUNCT_RE = re.compile(r"[^\w\s\-+*/.,%]", re.UNICODE)
+_PUNCT_RE = re.compile(r"[^\w\s\-+*/.,%()]", re.UNICODE)
 _FILLERS = ("пожалуйста", "скажи мне", "подскажи", "слушай", "ну", "а ну", "окей", "ок")
 
 

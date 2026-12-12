@@ -30,15 +30,29 @@ class Decision:
     text: str = ""
 
 
-_WAKE_FILLERS = ("эй", "скажи", "слушай")
-_WAKE_DISTRACTORS = {"машина", "малину", "малины", "малиновое"}
+_WAKE_FILLERS = ("эй", "скажи", "слушай", "ну")
+_WAKE_DISTRACTORS = {"машина", "малиновое"}
 
 
 def wake_prefix(text: str, wake_words: list[str]):
     pattern = "|".join(re.escape(name) for name in wake_words if name)
     if pattern:
-        return re.match(rf"^\s*(?:(?:эй|скажи|слушай)[,\s]+)?(?:{pattern})(?![\w-])[,!.?\s]*", text, re.I)
+        return re.match(rf"^\s*(?:(?:эй|скажи|слушай|ну)[,\s]+)?(?:{pattern})(?![\w-])[,!.?\s]*", text, re.I)
     return None
+
+
+def information_question(text: str) -> bool:
+    """Разрешаем восстановить только однозначную справочную реплику."""
+    return bool(re.fullmatch(
+        r"(?:который час|сколько времени|какое сегодня число|"
+        r"(?:какая )?(?:(?:сегодня|завтра|сейчас) )?погода"
+        r"(?: (?:сегодня|завтра|послезавтра|сейчас))?(?: (?:в |во )?[а-я-]+)?"
+        r"(?: (?:сегодня|завтра|послезавтра))?)", normalize(text)))
+
+
+def possible_question(text: str) -> bool:
+    # Vosk часто путает краткий предлог. Строгую проверку проходит результат GigaAM.
+    return information_question(text) or bool(re.match(r"^(?:какая )?погода\b", text))
 
 
 def uncertain_wake_words(text: str, wake_words: list[str]) -> int:
@@ -50,6 +64,19 @@ def uncertain_wake_words(text: str, wake_words: list[str]) -> int:
     if index >= len(words):
         return 0
     word = words[index]
+    # Падежные формы допускаем только для локальной перепроверки вопроса.
+    if (word in {"малину", "малины"} and len(words) > index + 1
+            and not possible_question(" ".join(words[index + 1:]))):
+        return 0
+    if index + 1 < len(words) and word + words[index + 1] in wake_words:
+        return index + 2
+    if (word.startswith("м") and "малина" in wake_words
+            and word not in _WAKE_DISTRACTORS):
+        # Искажённое или разбитое начало можно проверить локально перед вопросом.
+        for length in (1, 2):
+            end = index + length
+            if possible_question(" ".join(words[end:])):
+                return end
     if word in _WAKE_DISTRACTORS or len(word) < 4:
         return 0
     return index + 1 if any(

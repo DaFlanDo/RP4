@@ -10,6 +10,7 @@ from collections import Counter
 
 import requests
 
+from .result import ToolFailure
 from ..cancellation import check_cancelled
 from ..textutil import normalize
 
@@ -100,43 +101,43 @@ class HomeAssistant:
         brightness_step_pct: int | None = None,
     ) -> str:
         if state not in ("on", "off"):
-            return "Укажите, включить или выключить свет."
+            return ToolFailure("Укажите, включить или выключить свет.")
         if name is not None and not isinstance(name, str):
-            return "Укажите название лампы."
+            return ToolFailure("Укажите название лампы.")
         adjustments = (rgb_color, color_temp_kelvin, brightness_pct, brightness_step_pct)
         if state == "off" and any(value is not None for value in adjustments):
-            return "Цвет и яркость можно менять только при включённом свете."
+            return ToolFailure("Цвет и яркость можно менять только при включённом свете.")
         if rgb_color is not None and (
             not isinstance(rgb_color, list) or len(rgb_color) != 3
             or any(type(channel) is not int or not 0 <= channel <= 255 for channel in rgb_color)
             or not any(rgb_color)
         ):
-            return "Для цвета нужны три значения RGB от 0 до 255 и хотя бы одно ненулевое значение."
+            return ToolFailure("Для цвета нужны три значения RGB от 0 до 255 и хотя бы одно ненулевое значение.")
         if color_temp_kelvin is not None:
             if rgb_color is not None:
-                return "Выберите цвет или температуру белого света."
+                return ToolFailure("Выберите цвет или температуру белого света.")
             if type(color_temp_kelvin) is not int or not 1000 <= color_temp_kelvin <= 20000:
-                return "Укажите цветовую температуру в кельвинах."
+                return ToolFailure("Укажите цветовую температуру в кельвинах.")
         if brightness_pct is not None:
             if type(brightness_pct) is not int or not 1 <= brightness_pct <= 100:
-                return "Яркость можно установить от 1 до 100 процентов."
+                return ToolFailure("Яркость можно установить от 1 до 100 процентов.")
             if brightness_step_pct is not None:
-                return "Укажите нужную яркость или изменение яркости."
+                return ToolFailure("Укажите нужную яркость или изменение яркости.")
         if brightness_step_pct is not None and (
             type(brightness_step_pct) is not int or not 0 < abs(brightness_step_pct) <= 100
         ):
-            return "Яркость можно изменить на один–сто процентных пунктов."
+            return ToolFailure("Яркость можно изменить на один–сто процентных пунктов.")
         if not self.token:
-            return "Для управления светом ещё нужно подключить Home Assistant."
+            return ToolFailure("Для управления светом ещё нужно подключить Home Assistant.")
         try:
             if self.light_entity:
                 if not _LIGHT.fullmatch(self.light_entity):
-                    return "В конфигурации указан неверный идентификатор лампы."
+                    return ToolFailure("В конфигурации указан неверный идентификатор лампы.")
                 lights = [self._call(f"states/{self.light_entity}")]
             else:
                 lights = [light for light in self._call("states") if _LIGHT.fullmatch(light["entity_id"])]
             if not lights:
-                return "Home Assistant не нашёл доступных ламп."
+                return ToolFailure("Home Assistant не нашёл доступных ламп.")
             if name:
                 candidates = [light for light in lights if normalize(name) in (
                     normalize(light["entity_id"]), normalize(light["attributes"].get("friendly_name", "")),
@@ -147,29 +148,29 @@ class HomeAssistant:
                 return LightSelection(lights)
             light = candidates[0]
             if light["state"] in ("unknown", "unavailable"):
-                return "Эта лампа сейчас недоступна."
+                return ToolFailure("Эта лампа сейчас недоступна.")
             attributes = light["attributes"]
             modes = set(attributes.get("supported_color_modes") or [])
             settings = {}
             if rgb_color is not None:
                 if modes and not modes.intersection(_COLOR_MODES):
-                    return "Эта лампа не поддерживает цветной свет."
+                    return ToolFailure("Эта лампа не поддерживает цветной свет.")
                 settings["rgb_color"] = rgb_color
             if color_temp_kelvin is not None:
                 if modes and "color_temp" not in modes:
-                    return "Эта лампа не поддерживает настройку температуры белого света."
+                    return ToolFailure("Эта лампа не поддерживает настройку температуры белого света.")
                 minimum = attributes.get("min_color_temp_kelvin", color_temp_kelvin)
                 maximum = attributes.get("max_color_temp_kelvin", color_temp_kelvin)
                 settings["color_temp_kelvin"] = min(maximum, max(minimum, color_temp_kelvin))
             if brightness_pct is not None or brightness_step_pct is not None:
                 if modes and not modes.intersection(_DIMMABLE_MODES):
-                    return "Эта лампа не поддерживает регулировку яркости."
+                    return ToolFailure("Эта лампа не поддерживает регулировку яркости.")
                 if brightness_step_pct is not None:
                     current = attributes.get("brightness") if light["state"] == "on" else 0
                     if current is None:
-                        return "Лампа не сообщила свою текущую яркость."
+                        return ToolFailure("Лампа не сообщила свою текущую яркость.")
                     if light["state"] == "off" and brightness_step_pct < 0:
-                        return "Лампа уже выключена."
+                        return ToolFailure("Лампа уже выключена.")
                     brightness_pct = min(100, max(1, round(current * 100 / 255) + brightness_step_pct))
                 settings["brightness_pct"] = brightness_pct
             if not _light_matches(light, state, settings):
@@ -182,9 +183,9 @@ class HomeAssistant:
                     if _light_matches(light, state, settings):
                         break
                 else:
-                    return "Home Assistant принял команду, но лампа пока не подтвердила все настройки."
+                    return ToolFailure("Home Assistant принял команду, но лампа пока не подтвердила все настройки.")
         except (requests.RequestException, ValueError, KeyError, TypeError):
-            return "Не удалось выполнить команду через Home Assistant."
+            return ToolFailure("Не удалось выполнить команду через Home Assistant.")
         changes = []
         if "rgb_color" in settings:
             changes.append("Цвет лампы установлен.")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -32,17 +33,20 @@ class Utterance:
     wake_offset: int | None = None  # position of the Porcupine hit in this audio
     interruption: bool = False
 
-    def command_audio(self, skip_words: int) -> bytes:
+    def command_audio(self, skip_words: int, *, local: bool = False) -> bytes:
         if [word for word, _, _ in self.word_spans] != self.text.split():
             return b""
-        if skip_words >= len(self.word_spans):
+        if not 0 <= skip_words < len(self.word_spans):
             return b""
         start = self.word_spans[skip_words][1]
         end = self.word_spans[-1][2]
+        if local and 0 <= start < end <= len(self.audio):
+            # Вторая локальная модель может услышать слова, пропущенные Vosk.
+            return self.audio[start:]
         if self.wake_offset is not None and skip_words > 0:
-            # Keep all audio after the aligned wake word, including words Vosk missed.
+            # Для облака не выходим за метку последнего слова даже при Porcupine.
             boundary = self.word_spans[skip_words - 1][2]
-            return self.audio[boundary:] if 0 < boundary <= start < end <= len(self.audio) else b""
+            return self.audio[boundary:end] if 0 < boundary <= start < end <= len(self.audio) else b""
         return self.audio[start:end] if 0 <= start < end <= len(self.audio) else b""
 
     def wake_audio(self, words: int, rate: int) -> bytes:
@@ -83,20 +87,26 @@ class PhraseAssembler:
 
     def __init__(self, judge=None, complete_pause: float = 0.3, unfinished_pause: float = 3.0,
                  fallback_pause: float = 1.0, immediate: set[str] | None = None, rate: int = 16000,
-                 *, wake_pause: float = 0.0):
-        self.preroll_bytes = int(self.PREROLL * rate) * 2
+                 *, wake_pause: float = 0.0, weather_pause: float = 0.0,
+                 preroll_seconds: float = PREROLL):
+        self.preroll_bytes = int(preroll_seconds * rate) * 2
         self.judge = judge
         self.complete_pause = complete_pause
         self.unfinished_pause = unfinished_pause
         self.fallback_pause = fallback_pause
         self.immediate = immediate or set()
         self.wake_pause = wake_pause
+        self.weather_pause = weather_pause
+        self.rate = rate
         self.clear()
 
     def clear(self) -> None:
         self.parts: list[str] = []
         self.audio = bytearray()
         self.last_speech = 0.0
+        self.segment_end = 0.0
+        self.noise_floor = 35.0
+        self.voice_until = 0.0
         self.started = 0.0
         self.wait = self.fallback_pause
         self.finished: float | None = None  # вероятность конца мысли для последнего куска
@@ -108,11 +118,26 @@ class PhraseAssembler:
             return
         try:
             self.finished = self.judge(bytes(self.audio))
+            emit("Конец фразы", "Smart Turn", f"вероятность={self.finished:.2f}")
         except Exception:
             log.exception("Модель конца фразы не сработала")
             self.finished, self.wait = None, self.fallback_pause
             return
         self.wait = self.complete_pause if self.finished >= 0.5 else self.unfinished_pause
+
+    def _speech_resumed(self, data: bytes) -> bool:
+        """Энергия кадров по 20 мс. Порог привязан к фону паузы после сегмента."""
+        import numpy as np
+
+        size = max(1, self.rate // 50)
+        count = len(data) // (2 * size)
+        if not count:
+            return False
+        frames = np.frombuffer(data, dtype="<i2", count=count * size).astype(np.float32).reshape(-1, size)
+        levels = frames.std(axis=1)
+        active = levels > max(45, 3 * self.noise_floor)
+        self.noise_floor = 0.8 * self.noise_floor + 0.2 * float(levels.min())
+        return bool(active.any()) if count == 1 else bool((active[1:] & active[:-1]).any())
 
     def feed(self, data: bytes, final: str | None, partial: str, now: float, *,
              acoustic_wake: bool = False) -> Utterance | None:
@@ -126,15 +151,24 @@ class PhraseAssembler:
         if partial:
             self.last_speech = now  # человек ещё говорит
         if final:
+            self.segment_end = now
+            self.voice_until = 0.0
             self.parts.append(final)
             self.last_speech = now
             if " ".join(self.parts) in self.immediate:
                 self.wait = 0.0 if acoustic_wake else self.wake_pause
             else:
                 self._decide()
+                if re.search(r"\bпогода(?: (?:в|во|сегодня|завтра|сейчас))?$", final):
+                    self.wait = max(self.wait, self.weather_pause)
+        elif self.parts and not partial and self._speech_resumed(data):
+            # Короткая отсрочка до первого partial, с ограничением для постоянного шума.
+            self.voice_until = min(now + 0.8, self.segment_end + self.wait + 1.5)
         if not self.parts:
+            if now - self.started >= self.MAX_SECONDS or len(self.audio) > self.MAX_SECONDS * self.rate * 2 + self.preroll_bytes:
+                self.clear()
             return None
-        if now - self.last_speech >= self.wait or now - self.started >= self.MAX_SECONDS:
+        if now >= max(self.last_speech + self.wait, self.voice_until) or now - self.started >= self.MAX_SECONDS:
             return self.finish()
         return None
 
@@ -242,6 +276,7 @@ class Listener:
         self._interruption: deque[tuple[bytes, float]] | None = None
         self.muted = False
         self.partial = ""
+        self.dropped_blocks = 0
         self.heard_signal = False  # без доступа к микрофону macOS отдаёт чистые нули
         self.assembler = assembler or PhraseAssembler(rate=sample_rate)
         self._stop_q: queue.Queue[tuple[int, bytes]] | None = None
@@ -255,6 +290,23 @@ class Listener:
         self._stop_listening = False
         self._generation = 0
         self.music_active = True
+
+    def verify_malina(self, pcm: bytes) -> bool:
+        """Дополнительная проверка только спорного имени перед справочным вопросом."""
+        from vosk import KaldiRecognizer
+
+        grammar = ["малина", "марина", "машина", "алина", "малины", "малину", "[unk]"]
+        try:
+            rec = KaldiRecognizer(self.model, self.rate, json.dumps(grammar, ensure_ascii=False))
+            rec.SetWords(True)
+            rec.AcceptWaveform(pcm)
+            result = json.loads(rec.FinalResult()).get("result") or []
+            if result:
+                emit("Проверка обращения", "Vosk, ограниченный словарь", result[0]["word"])
+            return bool(result and result[0]["word"] == "малина" and result[0].get("conf", 0) >= 0.85)
+        except Exception:
+            log.warning("Дополнительная проверка имени недоступна", exc_info=True)
+            return False
 
     def enable_porcupine(self, detector: PorcupineWake, allow_activation) -> None:
         self.wake = detector
@@ -298,6 +350,8 @@ class Listener:
 
     def _callback(self, indata, frames, time_info, status) -> None:
         data = bytes(indata)
+        if getattr(status, "input_overflow", False):
+            self.dropped_blocks += 1
         captured_at = time.monotonic()
         if time_info is not None:
             captured_at -= max(0, time_info.currentTime - time_info.inputBufferAdcTime - frames / self.rate)
@@ -324,7 +378,7 @@ class Listener:
                         except queue.Full:
                             pass
             except queue.Full:
-                pass
+                self.dropped_blocks += 1
 
     def mute(self, on_word=None, *, listen_for_stop=True) -> None:
         """Во время ответа отслеживаем слова перебивания и сохраняем недавний звук при AEC."""
@@ -398,6 +452,7 @@ class Listener:
         # while it resolves partials; do not run Smart Turn on room conversation.
         if not self._wake_pending and self.wake_gate and not self.assembler.parts and not self.wake_gate(final or self.partial):
             if final:
+                emit("Пропуск", "Vosk", "нет допустимого обращения")
                 self.assembler.clear()
             self._words.clear()
             self.assembler.feed(data, None, "", now)
@@ -408,6 +463,8 @@ class Listener:
             if (elapsed >= 1.4 and not self.partial and not self.assembler.parts) or elapsed >= self.assembler.MAX_SECONDS:
                 utterance = self.assembler.finish()
         if utterance:
+            emit("Границы", "Vosk", f"буфер={len(utterance.audio) / (2 * self.rate):.2f} с, "
+                 f"потеряно блоков={self.dropped_blocks}")
             offset = self._bytes_seen - len(utterance.audio)
             if self._wake_pending:
                 utterance.wake_offset = max(0, self._wake_pending[1] - offset)

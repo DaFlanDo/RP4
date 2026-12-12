@@ -240,6 +240,11 @@ class IntentMatcher:
             day = 2 if "послезавтра" in q else 1 if "завтра" in q else 0
         if city is None:
             city = self._extract_city(q)
+            incomplete = city and (len(city) <= 2 or city in {"нем", "ней", "ним", "них", "миске", "иске", "минке"})
+            # Без предлога глагол во втором лице часто оказывается обрывком шумной речи.
+            verb = city and city.endswith(("ишь", "ешь", "ете", "ите")) and not re.search(r"\b(?:в|во) ", q)
+            if incomplete or verb or q.endswith((" в", " во")):
+                return IntentResult("В каком городе? Повторите вопрос с названием города.", "weather_city")
         place_text = city or self.tools.cfg["assistant"]["city"]
         self._remember("weather", city=city, day=day)
         try:
@@ -297,7 +302,11 @@ class IntentMatcher:
     def _extract_city(q: str) -> str | None:
         m = re.search(r"\b(?:в|во) ((?:нижнем|великом|ростове на|санкт) [а-я-]+|[а-я-]+)", q)
         if not m:
-            return None
+            # При тихом окончании ASR часто теряет короткое «в».
+            m = re.search(r"\bпогода (?:сегодня |завтра |сейчас )?([а-я-]+)(?: сегодня| завтра)?$", q)
+            if not m or m[1] in {"будет", "сейчас", "ожидается", "там", "тут", "дома", "снаружи",
+                                  "ночью", "утром", "вечером", "днем", "на", "за", "теперь"}:
+                return None
         city = m.group(1)
         if city in _NOT_CITY or city in ("завтра", "сегодня", "послезавтра"):
             return None

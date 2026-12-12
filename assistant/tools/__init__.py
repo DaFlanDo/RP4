@@ -17,6 +17,7 @@ from . import calc, currency, weather, wiki
 from .home_assistant import HomeAssistant
 from .music_assistant import MusicAssistant
 from .zigbee import ZigbeeHome
+from .result import ToolFailure
 
 log = logging.getLogger(__name__)
 
@@ -54,10 +55,10 @@ class Toolbox:
     VOLATILE = {"get_weather", "get_currency_rates", "get_datetime", "set_timer", "remember_fact", "set_volume",
                 "web_search", "get_room_temperature", "set_light", "play_music"}
 
-    def __init__(self, cfg: dict, store, notify: Callable[[str], None] | None = None):
+    def __init__(self, cfg: dict, store, notify: Callable[[str], bool | None] | None = None):
         self.cfg = cfg
         self.store = store
-        self.notify = notify or (lambda text: None)
+        self.notify = notify or (lambda text: False)
         self.tz = ZoneInfo(cfg["assistant"]["timezone"])
         self._timer_lock = threading.RLock()
         self._timers: dict[int, threading.Timer] = {}
@@ -131,7 +132,7 @@ class Toolbox:
     def set_timer(self, seconds: int, label: str = "") -> str:
         seconds = int(seconds)
         if seconds <= 0 or seconds > 24 * 3600:
-            return "Таймер можно поставить от секунды до суток."
+            return ToolFailure("Таймер можно поставить от секунды до суток.")
         what = f"«{label}»" if label else f"на {duration_phrase(seconds)}"
         with self._timer_lock:
             check_cancelled()
@@ -143,21 +144,33 @@ class Toolbox:
                 self.store.remove_timer(timer_id)
                 self._timers.pop(timer_id, None)
                 log.exception("Не удалось запустить таймер")
-                return "Не удалось поставить таймер."
+                return ToolFailure("Не удалось поставить таймер.")
         return f"Поставил таймер {what}."
 
-    def _schedule(self, timer_id: int, deadline: float, label: str, *, delay: float = 0) -> None:
+    def _schedule(self, timer_id: int, deadline: float, label: str, *, delay: float = 0, attempt: int = 0) -> None:
         def fire():
             with self._timer_lock:
                 if self._timers.get(timer_id) is not timer:
                     return
+                remaining = self.store.claim_timer(timer_id)
+                if remaining is None:
+                    self._timers.pop(timer_id, None)
+                    return
+                if remaining:
+                    self._schedule(timer_id, deadline, label, delay=remaining, attempt=attempt)
+                    return
             try:
-                self.notify(f"Время вышло! Таймер {label}.")
+                if self.notify(f"Время вышло! Таймер {label}.") is False:
+                    raise RuntimeError("Озвучка не завершена")
             except Exception:
                 log.exception("Не удалось доставить уведомление таймера")
                 with self._timer_lock:
                     if self._timers.get(timer_id) is timer:
-                        self._schedule(timer_id, deadline, label, delay=30)
+                        self.store.release_timer(timer_id)
+                        if attempt < 3:
+                            self._schedule(timer_id, deadline, label, delay=30 * 2**attempt, attempt=attempt + 1)
+                        else:
+                            self._timers.pop(timer_id, None)  # запись останется до перезапуска
             else:
                 with self._timer_lock:
                     self.store.remove_timer(timer_id)
@@ -194,8 +207,8 @@ class Toolbox:
     def play_music(self, query: str) -> str:
         if not query.strip():
             return "Какой трек включить? Назови исполнителя и название."
-        text, _ = self.music.play(query.strip())
-        return text
+        text, started = self.music.play(query.strip())
+        return text if started else ToolFailure(text)
 
     def search_wikipedia(self, query: str) -> str:
         return wiki.search(query, self.store)
@@ -223,7 +236,7 @@ class Toolbox:
         except Interrupted:
             raise
         except Exception:
-            return "Не получилось поменять громкость."
+            return ToolFailure("Не получилось поменять громкость.")
         return f"Громкость {level} процентов." if level is not None else ("Сделал громче." if (delta or 0) > 0 else "Сделал тише.")
 
     # ---------- описание для Claude ----------
@@ -387,8 +400,8 @@ class Toolbox:
         except Interrupted:
             raise
         except TypeError as e:
-            return f"Неверные аргументы: {e}"
+            return ToolFailure(f"Неверные аргументы: {e}")
         except Exception as e:  # сеть упала и т.п. — модель сама извинится
-            return f"Ошибка инструмента: {e}"
+            return ToolFailure(f"Ошибка инструмента: {e}")
 
 

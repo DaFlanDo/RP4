@@ -8,6 +8,11 @@ instance=rp4smart-music-assistant
 player_service=rp4smart-snapclient.service
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
+if ! systemctl --user is-active --quiet rp4smart-audio.service; then
+    echo "Сначала настройте пользовательский профиль PulseAudio по инструкции в README.md." >&2
+    exit 1
+fi
+
 sudo -v
 if ! command -v snapclient >/dev/null; then
     sudo apt-get install -y --no-install-recommends docker.io docker-cli snapclient

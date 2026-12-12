@@ -84,7 +84,7 @@ class ScribeRecognizer:
             tag_audio_events=False, request_options={"max_retries": 0}, **extra)
         if self.store is not None:  # учёт для статистики: распознавание оплачивается по секундам звука
             key = "stt_seconds:" + time.strftime("%Y-%m")
-            self.store.kv_put(key, (self.store.kv_get(key) or 0) + len(pcm) / 2 / self.rate, 40 * 86400)
+            self.store.increment(key, len(pcm) / 2 / self.rate)
         return result.text.strip()
 
 
@@ -103,7 +103,7 @@ class HybridRecognizer:
     def transcribe(self, pcm: bytes) -> str:
         return self.transcribe_with_model(pcm)[0]
 
-    def transcribe_with_model(self, pcm: bytes) -> tuple[str, str]:
+    def transcribe_with_model(self, pcm: bytes, local_pcm: bytes | None = None) -> tuple[str, str]:
         now = time.monotonic()
         if self.fallback is None or now >= self._skip_until:
             future = self._pool.submit(self.primary.transcribe, pcm)
@@ -127,7 +127,7 @@ class HybridRecognizer:
         if self.fallback is None:
             raise RuntimeError("нет запасного распознавания")
         self.last_source = "GigaAM"
-        return self.fallback.transcribe(pcm), getattr(self.fallback, "model_label", "GigaAM")
+        return self.fallback.transcribe(local_pcm or pcm), getattr(self.fallback, "model_label", "GigaAM")
 
 
 def strip_wake(text: str, wake_words: list[str]) -> str:
@@ -135,12 +135,13 @@ def strip_wake(text: str, wake_words: list[str]) -> str:
     return (text[prefix.end():] if prefix else text).strip(" ,.!?")
 
 
-def refine_command(recognizer, pcm: bytes, rough: str, wake_words: list[str], *, trace_stage: str = "") -> str:
+def refine_command(recognizer, pcm: bytes, rough: str, wake_words: list[str], *, trace_stage: str = "",
+                   local_pcm: bytes | None = None) -> str:
     """Лучшая расшифровка команды; если точная модель недоступна или ничего не услышала — черновик Vosk."""
     if recognizer is not None:
         try:
             if isinstance(recognizer, HybridRecognizer):
-                text, model = recognizer.transcribe_with_model(pcm)
+                text, model = recognizer.transcribe_with_model(pcm, local_pcm)
             else:
                 text = recognizer.transcribe(pcm)
                 model = getattr(recognizer, "model_label", type(recognizer).__name__)

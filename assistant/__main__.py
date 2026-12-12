@@ -67,7 +67,10 @@ def main() -> None:
         return speaker
 
     with ThreadPoolExecutor(max_workers=1) as startup:
-        def notify(text: str) -> None:
+        ready = threading.Event()
+
+        def notify(text: str) -> bool:
+            ready.wait()
             from .voice import sounds
 
             with speak_lock:
@@ -76,13 +79,18 @@ def main() -> None:
                 try:
                     ui.status(f"⏰ {text}", "bold yellow")
                     sounds.play("wake", cfg["tts"].get("output_device"))
-                    speaker_ready.result().say(text)
+                    voice = speaker_ready.result()
+                    from .voice.tts import PrintSpeaker
+                    if isinstance(voice, PrintSpeaker):
+                        return args.text
+                    return voice.say(text)
                 finally:
                     if "unmute" in hooks:
                         hooks["unmute"]()
 
         assistant = Assistant(cfg, notify=notify)
         speaker_ready = startup.submit(load_speaker, assistant.store)
+        ready.set()
         ui.banner(cfg["assistant"]["name"], "текст" if args.text else "голос")
         try:
             if args.text:
@@ -136,7 +144,8 @@ def respond(cfg: dict, assistant: Assistant, speaker, command: str, barge=None, 
         if reply and reply.layer == "error":
             speaker.cue("error", out_dev)
         # Правила и кэш потока не дают, а ошибку надо сказать, даже если часть ответа уже прозвучала
-        if reply and reply.speak and (not stream.fed or reply.clarification or reply.layer == "error"):
+        if reply and reply.speak and (not stream.fed or reply.clarification
+                                      or reply.layer in {"error", "budget"} or reply.tool_failed):
             speech = reply.text
             if on_audio and reply.clarification and reply.clarification.free_text and not (conversational or reply.discussion):
                 speech += f' Начните ответ с «{cfg["assistant"]["wake_words"][0]}».'
@@ -175,7 +184,13 @@ def run_text(cfg: dict, assistant: Assistant, speaker) -> None:
 def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: dict) -> None:
     from .voice import sounds
     from .voice.asr import CommandRecognizer, HybridRecognizer, ScribeRecognizer, refine_command
-    from .voice.conversation import BargeIn, Conversation, Decision, PAUSE_WORD, STOP_WORDS, uncertain_wake_words, wake_prefix
+    from .voice.conversation import (
+        BargeIn, Conversation, Decision, PAUSE_WORD, STOP_WORDS,
+        information_question, possible_question, uncertain_wake_words, wake_prefix,
+    )
+    from .intents import IntentMatcher
+    from .textutil import normalize
+    from .voice.trace import emit
     from .voice.stt import Listener, PhraseAssembler
     from .voice.wake import PorcupineWake, report_detection
 
@@ -192,8 +207,10 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
     complete_pause = s.get("complete_pause_seconds", 0.9)
     assembler = PhraseAssembler(judge, complete_pause, s.get("unfinished_pause_seconds", 3.0),
                                 s.get("end_pause_seconds", 1.0), set(wake_words), s["sample_rate"],
-                                wake_pause=complete_pause)
-    echo_cancelled = s.get("echo_cancelled", False)
+                                wake_pause=complete_pause, weather_pause=s.get("weather_pause_seconds", 1.6),
+                                preroll_seconds=3.0)
+    from .voice.audio import echo_cancellation_enabled
+    echo_cancelled = echo_cancellation_enabled(s.get("echo_cancelled", "auto"))
     listener = Listener(s["model_path"], s["sample_rate"], s.get("input_device"), assembler,
                         retain_interruptions=echo_cancelled and a.get("barge_in", True))
     hooks["mute"] = lambda: listener.mute(listen_for_stop=False)
@@ -260,10 +277,23 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
             command_recognizer = local if music.playback_overlaps(utterance.started) else recognizer
             if decision.kind == "command" and command_recognizer:
                 skip = len(utterance.text.split()) - len(command.split())
-                pcm = utterance.command_audio(skip)
+                weather = "погод" in command.lower()
+                use_local = local is not None and (command_recognizer is local or weather)
+                pcm = utterance.command_audio(skip, local=use_local)
                 if pcm:
                     asr_start = time.monotonic()
-                    command = refine_command(command_recognizer, pcm, command, [], trace_stage="Команда")
+                    emit("Границы", "Локально" if use_local else "Scribe",
+                         f"команда={len(pcm) / (2 * s['sample_rate']):.2f} с")
+                    refined = refine_command(local if use_local else command_recognizer, pcm, command, [],
+                                             trace_stage="Команда",
+                                             local_pcm=None if use_local else utterance.command_audio(skip, local=True))
+                    # Сохраняем город черновика, если уточняющая модель потеряла его.
+                    if weather:
+                        old_city = IntentMatcher._extract_city(normalize(command))
+                        new_city = IntentMatcher._extract_city(normalize(refined))
+                        if "погод" not in refined.lower() or (old_city and not new_city):
+                            refined = command
+                    command = refined
                     timings.asr_ms = round((time.monotonic() - asr_start) * 1000)
             check_cancelled()
             if a.get("transcript_days", 0) > 0:
@@ -353,17 +383,38 @@ def run_voice(cfg: dict, assistant: Assistant, get_speaker, speak_lock, hooks: d
             utterance.word_spans = ()
         decision = conv.hear(utterance.text, now, utterance.started)
         if (decision.kind == "ignore" and not music_in_capture and recover_wake
-                and legacy_wake and not conv.until and now - last_wake_check >= 1.5):
+                and legacy_wake and not conv.until):
             words = uncertain_wake_words(utterance.text, wake_words)
             pcm = utterance.wake_audio(words, s["sample_rate"])
-            if pcm:
+            tail = " ".join(utterance.text.split()[words:])
+            question = words and possible_question(tail)
+            if question or (pcm and now - last_wake_check >= 1.5):
                 last_wake_check = now
-                transcript = refine_command(local, pcm, "", [], trace_stage="Проверка обращения")
-                if wake_prefix(transcript, wake_words):
+                transcript = refine_command(local, pcm, "", [], trace_stage="Проверка обращения") if pcm else ""
+                confirmed = wake_prefix(transcript, wake_words)
+                if question:
+                    # Для вопроса проверяем либо команду после подтверждённого имени,
+                    # либо всю фразу локально. Действия требуют нового обращения.
+                    if (not confirmed and pcm and "малина" in wake_words
+                            and hasattr(listener, "verify_malina")):
+                        confirmed = listener.verify_malina(pcm)
+                    clip = utterance.command_audio(words, local=True) if confirmed else b""
+                    if clip:
+                        answer = refine_command(local, clip, "", [], trace_stage="Проверка вопроса")
+                        full = f"{wake_words[0]} {answer}"
+                    else:
+                        full = refine_command(local, utterance.audio, "", [], trace_stage="Проверка вопроса")
+                    match = wake_prefix(full, wake_words)
+                    if match and information_question(full[match.end():]):
+                        decision = conv.hear(full, now, utterance.started)
+                        utterance.word_spans = ()  # не повторять ASR и не отправлять в Scribe
+                        prefix = match
+                if wake_prefix(transcript, wake_words) and decision.kind == "ignore":
                     decision = Decision("wake")
                     conv.open(time.monotonic())
                     prefix = True
-                    logging.info("GigaAM подтвердила тихое обращение")
+                if decision.kind == "ignore":
+                    emit("Пропуск", "GigaAM", "обращение не подтверждено")
         if wake_detector is not None and not wake_detector.primary and prefix and decision.kind != "ignore":
             report_detection("Vosk")
         if decision.kind == "ignore":

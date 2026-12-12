@@ -7,6 +7,7 @@ import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -25,18 +26,20 @@ class Speaker:
         self._lock = threading.Lock()
         self.is_speaking = threading.Event()
 
-    def say(self, text: str) -> None:
+    def say(self, text: str) -> bool:
         text = for_speech(text)
         if not text:
-            return
+            return False
         with self._lock:
             if is_cancelled():
-                return
+                return False
             self.is_speaking.set()
             try:
                 self._say(text)
+                return not is_cancelled()
             except Exception:
                 log.exception("Ошибка синтеза речи")
+                return False
             finally:
                 self.is_speaking.clear()
 
@@ -78,11 +81,15 @@ class PiperSpeaker(Speaker):
 
         self._stop.clear()
         # Синтезируем по предложениям и сразу играем — первая фраза звучит быстрее
+        played = False
         for chunk in self.voice.synthesize(text, syn_config=self.syn_config):
             if self._stop.is_set():
                 break
             audio = np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16)
             playback.play(audio, chunk.sample_rate, self.device)
+            played = True
+        if not played and not self._stop.is_set():
+            raise RuntimeError("Piper не вернул звук")
 
     def stop(self) -> None:
         self._stop.set()
@@ -144,6 +151,9 @@ class ElevenLabsSpeaker(Speaker):
         self.fallback = fallback
         self.cache_dir = resolve_path(cfg.get("cache_dir", "data/tts_cache"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_limit = int(cfg.get("cache_max_mb", 128) * 1024 * 1024)
+        self._cache_lock = threading.Lock()
+        self._trim_cache()
         self.dead = False
         self._stop = threading.Event()
         self._downloads = threading.BoundedSemaphore(2)
@@ -171,6 +181,41 @@ class ElevenLabsSpeaker(Speaker):
             client = ElevenLabs(api_key=key, httpx_client=transport)
         self.client = client
 
+    def _trim_cache(self):
+        # Удаляем только файлы, имена которых созданы нашим _path.
+        entries = []
+        try:
+            for path in self.cache_dir.glob("*.pcm"):
+                if len(path.stem) != 64 or any(c not in "0123456789abcdef" for c in path.stem):
+                    continue
+                stat = path.stat()
+                entries.append((stat.st_mtime_ns, path, stat.st_size))
+            size = sum(item[2] for item in entries)
+            for _, path, length in sorted(entries):
+                if size <= self.cache_limit:
+                    break
+                path.unlink(missing_ok=True)
+                size -= length
+        except OSError:
+            log.warning("Не удалось ограничить кэш озвучки", exc_info=True)
+
+    def _cache_audio(self, path, audio):
+        if not audio or len(audio) > self.cache_limit:
+            return
+        with self._cache_lock:
+            try:
+                with tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False) as tmp:
+                    try:
+                        tmp.write(audio)
+                        tmp.flush()
+                        os.replace(tmp.name, path)
+                    finally:
+                        if os.path.exists(tmp.name):
+                            os.unlink(tmp.name)
+                self._trim_cache()
+            except OSError:
+                log.warning("Не удалось сохранить кэш озвучки", exc_info=True)
+
     def _month_key(self) -> str:
         return "tts_chars:" + time.strftime("%Y-%m")
 
@@ -185,25 +230,30 @@ class ElevenLabsSpeaker(Speaker):
         """Скачивает фразы в кэш без проигрывания. Заодно «будит» голос: первый запрос к нему идёт до 10–20 с."""
         for text in map(for_speech, texts):
             path = self._path(text)
-            if path.exists() or self.dead or (self.limit and self.chars_used() + len(text) > self.limit):
+            month = self._month_key()
+            if path.exists() or self.dead or not self.store.increment(month, len(text), self.limit):
                 continue
             try:
                 audio = b"".join(self.client.text_to_speech.stream(
                     self.voice_id, text=text, model_id=self.model_id, output_format=f"pcm_{self.RATE}",
                     request_options={"max_retries": 0}))
             except Exception as e:
+                self.store.increment(month, -len(text))
                 log.info("Не удалось заранее скачать фразу (%s)", e)
                 return
-            self.store.kv_put(self._month_key(), self.chars_used() + len(text), 40 * 86400)
-            path.write_bytes(audio)
+            self._cache_audio(path, audio)
 
     def _say(self, text: str) -> None:
         self._stop.clear()
         path = self._path(text)
-        if path.exists():
-            self._play(iter([path.read_bytes()]))
+        try:
+            cached = path.read_bytes()
+        except OSError:
+            cached = None
+        if cached:
+            self._play(iter([cached]))
             return
-        if self.dead or (self.limit and self.chars_used() + len(text) > self.limit):
+        if self.dead:
             self.fallback._say(text)
             return
         audio = bytearray()
@@ -252,21 +302,42 @@ class ElevenLabsSpeaker(Speaker):
         if not self._downloads.acquire(blocking=False):
             self.fallback._say(text)
             return
-        threading.Thread(target=download, daemon=True).start()
+        month = self._month_key()
+        try:
+            reserved = self.store.increment(month, len(text), self.limit)
+        except Exception:
+            self._downloads.release()
+            raise
+        if not reserved:
+            self._downloads.release()
+            self.fallback._say(text)
+            return
+        try:
+            threading.Thread(target=download, daemon=True).start()
+        except RuntimeError:
+            self._downloads.release()
+            self.store.increment(month, -len(text))
+            self.fallback._say(text)
+            return
         try:
             self._play(chunks())
         except Exception as e:
             log.warning("ElevenLabs не ответил (%s), говорит запасной голос", e)
             if getattr(e, "status_code", None) in self.DEAD_CODES:
                 self.dead = True
-            if not audio and not is_cancelled():  # если звук уже пошёл, не начинаем фразу заново
+            if audio:
+                raise  # частичное воспроизведение не подтверждает доставку
+            self.store.increment(month, -len(text))
+            if not is_cancelled():
                 self.fallback._say(text)
             return
         finally:
             closed.set()
-        self.store.kv_put(self._month_key(), self.chars_used() + len(text), 40 * 86400)
         if complete and not self._stop.is_set() and not is_cancelled():
-            path.write_bytes(bytes(audio))
+            if audio:
+                self._cache_audio(path, audio)
+            else:
+                self.fallback._say(text)
 
     def _play(self, chunks) -> None:
         playback.play_chunks(chunks, self.RATE, self.device, self._stop.is_set)
@@ -292,7 +363,8 @@ class CommandSpeaker(Speaker):
         playback.playback_started()
         if is_cancelled():
             self.stop()
-        self._proc.wait()
+        if self._proc.wait() and not is_cancelled():
+            raise RuntimeError("Программа озвучки завершилась с ошибкой")
 
     def stop(self) -> None:
         if self._proc and self._proc.poll() is None:
@@ -300,8 +372,11 @@ class CommandSpeaker(Speaker):
 
 
 class PrintSpeaker(Speaker):
+    def say(self, text: str) -> bool:
+        return False  # Текст уже показан в консоли.
+
     def _say(self, text: str) -> None:
-        pass  # текст и так показывается в консоли
+        raise RuntimeError("Голосовой движок недоступен")
 
 
 def make_speaker(cfg: dict, store=None) -> Speaker:

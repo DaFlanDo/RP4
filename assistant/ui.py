@@ -69,7 +69,7 @@ def status(text: str, style: str = "dim") -> None:
 
 def stats(store) -> None:
     now = time.time()
-    for title, since in (("Сегодня", now - 86400), ("Всего", 0)):
+    for title, since in (("Сегодня", store.midnight()), ("Всего", 0)):
         rows = store.layer_stats(since)
         table = Table(title=title, title_justify="left", header_style="bold")
         for col in ("Слой", "Запросов", "Стоимость $", "Средн. мс", "Вход ток.", "Выход ток."):

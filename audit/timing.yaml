@@ -1,0 +1,5 @@
+stt:
+  complete_pause_seconds: 0.9
+  unfinished_pause_seconds: 3.0
+  end_pause_seconds: 1.0
+  command_threads: 3

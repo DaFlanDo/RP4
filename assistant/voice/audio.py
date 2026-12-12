@@ -24,6 +24,14 @@ _playbacks = set()
 _playback_lock = threading.Lock()
 
 
+def echo_cancellation_enabled(setting) -> bool:
+    """Автоматически доверяем только паре AEC из штатного профиля PulseAudio."""
+    if setting != "auto":
+        return setting is True
+    return bool(os.getenv("RP4SMART_PACAT") and os.getenv("PULSE_SOURCE") == "rp4smart_aec_mic"
+                and os.getenv("PULSE_SINK") == "rp4smart_aec_speaker")
+
+
 def _pulse_command(mode: str, rate: int, channels: int = 1) -> list[str]:
     latency = 120 if mode == "record" else 100
     return [

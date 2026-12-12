@@ -30,5 +30,6 @@ cat <<MSG
   2. Проверьте звук:      arecord -l ; aplay -l ; .venv/bin/python -m sounddevice
   3. Проверьте в тексте:  .venv/bin/python -m assistant --text
   4. Голосом:             .venv/bin/python -m assistant
-  5. Автозапуск:          sudo systemctl enable --now rp4smart ; journalctl -u rp4smart -f
+  5. Выберите один профиль. Для WebRTC AEC см. README.md и scripts/install_aec.sh.
+     Обычный автозапуск:          sudo systemctl enable --now rp4smart ; journalctl -u rp4smart -f
 MSG

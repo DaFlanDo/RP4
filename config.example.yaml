@@ -49,10 +49,11 @@ stt:
   # Паузы сверх ~0,5 с, которые ждёт сам Vosk:
   complete_pause_seconds: 0.55    # запас тишины после обращения или законченной мысли
   unfinished_pause_seconds: 2.0   # «поставь будильник на…», «эээ» — ждём продолжения
+  weather_pause_seconds: 1.6     # время для уточнения города после «какая погода»
   end_pause_seconds: 0.9          # если модели нет
   sample_rate: 16000
   input_device: null        # null = устройство по умолчанию, или номер/имя из `python -m sounddevice`
-  echo_cancelled: true      # true, когда микрофон и колонки подключены через WebRTC AEC (systemd/audio/pulse.pa)
+  echo_cancelled: auto      # auto для штатного PulseAudio, true для аппаратного AEC, false без AEC
 
 tts:
   engine: "elevenlabs"      # silero | elevenlabs | piper | say (macOS) | espeak | print
@@ -68,6 +69,7 @@ tts:
     model_id: "eleven_v4_turbo"        # 0,2 кредита за символ, первый звук ~0,2 с (первый запрос к голосу до ~10 с)
     # Замер: 0,2 кредита за символ. 150 000 символов = 30 000 кредитов из 40 000 тарифа.
     monthly_char_limit: 150000         # после него говорит Piper (0 — без лимита)
+    cache_max_mb: 128         # ограничение аудиокэша, 0 отключает его
     cache_dir: "data/tts_cache"        # готовые фразы повторно не оплачиваются
   piper_model: "models/piper/ru_RU-irina-medium.onnx"
   length_scale: 1.0         # >1 медленнее, <1 быстрее

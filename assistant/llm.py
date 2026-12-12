@@ -13,7 +13,7 @@ from .cancellation import check_cancelled
 from .dialog import Clarification
 from .textutil import normalize
 from .tools.home_assistant import LightSelection
-from .tools import Toolbox
+from .tools import Toolbox, ToolFailure
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +80,8 @@ class LLMResult:
     cost: float = 0.0
     tools_used: list[str] = field(default_factory=list)
     escalated: bool = False
+    budget_blocked: bool = False
+    tool_failed: bool = False
     clarification: Clarification | None = None
     observations: list[str] = field(default_factory=list)
 
@@ -100,14 +102,14 @@ class ClaudeBrain:
     # ---------- публичное ----------
 
     def ask(self, text: str, tier: str, history: list[dict], context_note: str, allow_escalate: bool = True,
-            on_text=None, *, before_tool=None) -> LLMResult:
+            on_text=None, *, before_tool=None, record_step=None) -> LLMResult:
         """on_text(кусок) вызывается по мере прихода ответа — для озвучки по предложениям."""
         tiers = self.llm_cfg["tiers"]
         # Передавать вопрос дальше есть смысл, только если следующая модель другая
         can_escalate = allow_escalate and tier == "fast" and tiers["fast"]["model"] != tiers["smart"]["model"]
-        result = self._run(text, tier, history, context_note, can_escalate, on_text, before_tool)
+        result = self._run(text, tier, history, context_note, can_escalate, on_text, before_tool, record_step)
         if result.escalated:
-            smart = self._run(text, "smart", history, context_note, False, on_text, before_tool)
+            smart = self._run(text, "smart", history, context_note, False, on_text, before_tool, record_step)
             smart.usage.add(result.usage)
             smart.cost += result.cost
             smart.tools_used = result.tools_used + smart.tools_used
@@ -119,7 +121,14 @@ class ClaudeBrain:
     def price(self, model: str, usage: Usage, web_searches: int = 0) -> float:
         prices = self.llm_cfg["prices"]
         model = model.replace(".", "-")  # провайдер может вернуть claude-haiku-5.5
-        row = prices.get(model) or next((v for k, v in prices.items() if model.startswith(k)), (0, 0))
+        row = prices.get(model) or next((v for k, v in prices.items() if model.startswith(k)), None)
+        if row is None:
+            log.warning("Неизвестный тариф %s, оценка по максимальным ценам конфигурации", model)
+            if not prices:
+                raise ValueError("Не настроены цены моделей")
+            row = [max(p[0] for p in prices.values()), max(p[1] for p in prices.values()),
+                   max(p[2] if len(p) >= 4 else p[0] * 0.1 for p in prices.values()),
+                   max(p[3] if len(p) >= 4 else p[0] * 1.25 for p in prices.values())]
         p_in, p_out = row[:2]
         # [вход, выход, чтение кэша, запись кэша]; без последних двух — обычные множители Anthropic
         p_read, p_write = row[2:4] if len(row) >= 4 else (p_in * 0.1, p_in * 1.25)
@@ -187,27 +196,45 @@ class ClaudeBrain:
             return stream.get_final_message()
 
     def _run(self, text: str, tier: str, history: list[dict], context_note: str, allow_escalate: bool,
-             on_text=None, before_tool=None) -> LLMResult:
+             on_text=None, before_tool=None, record_step=None) -> LLMResult:
         params = self._request(tier, allow_escalate)
         timeout = self.llm_cfg["tiers"][tier].get("timeout_seconds", 40)
         # Время и факты — отдельным системным сообщением: так они не сбивают кэш и модель не путает их с репликой
         messages = list(history) + [{"role": "user", "content": text}, {"role": "system", "content": context_note}]
         result = LLMResult(text="", model=params["model"], tier=tier)
-        web_searches = 0
-
+        last_output = ""
+        store = self.toolbox.store
+        limit = self.llm_cfg["hard_daily_limit_usd"]
+        max_searches = sum(t.get("max_uses", 0) for t in params["tools"] if t.get("name") == "web_search")
         for _ in range(MAX_STEPS):
             check_cancelled()
-            resp = self._create({**params, "messages": messages}, timeout, on_text)
+            request = {**params, "messages": messages}
+            # Резервируем с запасом. Фактическое число токенов сообщает провайдер.
+            size = len(json.dumps(request, ensure_ascii=False, default=str).encode())
+            estimate = self.price(params["model"], Usage(cache_write=size, output_tokens=params["max_tokens"]),
+                                  max_searches)
+            with store.reserve_step(estimate, limit, 3 * timeout + 60) as allowed:
+                if not allowed:
+                    result.budget_blocked = True
+                    result.text = last_output or "Остатка дневного лимита недостаточно для запроса."
+                    return result
+                check_cancelled()
+                resp = self._create(request, timeout, on_text)
+                u = resp.usage
+                step = Usage(u.input_tokens or 0, u.output_tokens or 0,
+                             getattr(u, "cache_read_input_tokens", 0) or 0, getattr(u, "cache_creation_input_tokens", 0) or 0)
+                stu = getattr(u, "server_tool_use", None)
+                searches = (getattr(stu, "web_search_requests", 0) or 0) if stu else 0
+                server_search = any(b.type == "server_tool_use" and b.name == "web_search" for b in resp.content)
+                if (searches or server_search) and "web_search" not in result.tools_used:
+                    result.tools_used.append("web_search")
+                result.model = resp.model or params["model"]
+                cost = self.price(result.model, step, searches)
+                if record_step:
+                    record_step(result.model, step, cost)
+                result.usage.add(step)
+                result.cost += cost
             check_cancelled()
-            u = resp.usage
-            step = Usage(u.input_tokens or 0, u.output_tokens or 0,
-                         getattr(u, "cache_read_input_tokens", 0) or 0, getattr(u, "cache_creation_input_tokens", 0) or 0)
-            stu = getattr(u, "server_tool_use", None)
-            searches = (getattr(stu, "web_search_requests", 0) or 0) if stu else 0
-            web_searches += searches
-            result.usage.add(step)
-            result.cost += self.price(resp.model or params["model"], step, searches)
-            result.model = resp.model or params["model"]
 
             if resp.stop_reason == "refusal":
                 result.text = "Извините, с этим я помочь не могу."
@@ -243,7 +270,7 @@ class ClaudeBrain:
                 messages.append({"role": "assistant", "content": resp.content})
                 outputs = []
                 for call in calls:
-                    if call.name in {"set_light", "set_volume", "remember_fact", "set_timer"} and re.match(
+                    if call.name in {"set_light", "set_volume", "remember_fact", "set_timer", "play_music"} and re.match(
                         r"^(?:как |почему |зачем |объясни |расскажи |не |никогда не )", normalize(text)
                     ):
                         outputs.append({"type": "tool_result", "tool_use_id": call.id, "is_error": True,
@@ -254,11 +281,16 @@ class ClaudeBrain:
                     result.tools_used.append(call.name)
                     args = call.input if isinstance(call.input, dict) else {}
                     output = self.toolbox.run(call.name, args)
+                    if isinstance(output, ToolFailure):
+                        result.tool_failed = True
+                        result.text = str(output)
+                        return result
                     if isinstance(output, LightSelection):
                         settings = {key: value for key, value in args.items() if key != "name"}
                         result.clarification = Clarification(output.choices, light_settings=settings)
                         result.text = str(output)
                         return result
+                    last_output = str(output)
                     if call.name in _OBSERVED_TOOLS:
                         result.observations.append(f"{call.name} {json.dumps(args, ensure_ascii=False)[:180]}: {output[:240]}")
                     log.info("Инструмент %s завершён", call.name)
@@ -274,5 +306,5 @@ class ClaudeBrain:
             result.escalated = True
             return result
         if not result.text:
-            result.text = "Готово." if result.tools_used else "Не знаю, что ответить."
+            result.text = last_output or "Не знаю, что ответить."
         return result

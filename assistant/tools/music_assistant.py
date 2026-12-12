@@ -138,7 +138,7 @@ class MusicAssistant:
         def check_queue():
             try:
                 queue = self._call("player_queues/get", {"queue_id": self.player_id}, (0.5, 1))
-                if isinstance(queue, dict) and queue.get("state") != "playing":
+                if isinstance(queue, dict) and queue.get("state") in {"idle", "paused", "stopped"}:
                     with self._playback_lock:
                         if self._check_playback_at == next_check and self._playback_until == float("inf"):
                             self._playback_until = time.monotonic() + 1
@@ -195,7 +195,9 @@ class MusicAssistant:
                         "queue_id": self.player_id, "media": track["uri"], "option": "replace",
                     }, (2, 8))
                 except Exception:
-                    self._playback_until = 0.0
+                    # Сервер мог принять команду до разрыва связи.
+                    self._playback_until = float("inf")
+                    self._check_playback_at = time.monotonic() + 3
                     raise
                 self._playback_until = float("inf")
                 self._check_playback_at = time.monotonic() + 3

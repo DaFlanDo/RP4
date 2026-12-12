@@ -53,6 +53,7 @@ class Reply:
     speak: bool = True
     clarification: Clarification | None = None
     discussion: bool = False
+    tool_failed: bool = False
     observations: tuple[str, ...] = ()
 
 
@@ -60,6 +61,8 @@ class Assistant:
     def __init__(self, cfg: dict, notify=None, client=None):
         self.cfg = cfg
         self.store = Store(resolve_path(cfg["cache"]["db_path"]))
+        self.store.maintain(cfg["assistant"].get("transcript_days", 0))
+        self._forgot_at = self.store.kv_get("forgot_at")
         self.toolbox = Toolbox(cfg, self.store, notify=notify)
         self.intents = IntentMatcher(self.toolbox, cfg["assistant"]["name"])
         self._owner = None
@@ -110,19 +113,31 @@ class Assistant:
             return None
         start = time.monotonic()
         check_cancelled()
-        if self.context_expired(start):
+        revision = self.store.kv_get("forgot_at")
+        if self.context_expired(start) or revision != self._forgot_at:
+            self._forgot_at = revision
             self.history.clear()
             self.observations.clear()
             self.intents.ctx = DialogContext()
             self._history_ts = 0.0
-        reply = self._route(raw_text.strip(), q, on_text, before_tool, continuation)
+        request_id = None
+
+        def record_step(model, usage, cost):
+            nonlocal request_id
+            request_id = self.store.record_step(request_id, model, usage, cost)
+
+        reply = self._route(raw_text.strip(), q, on_text, before_tool, continuation, record_step)
         check_cancelled()
         reply.latency_ms = int((time.monotonic() - start) * 1000)
         days = self.cfg["assistant"].get("transcript_days", 0)
-        if days > 0:
-            self.store.expire_transcripts(days)
-        self.store.log_request(q if days > 0 else None, reply.layer, reply.model, reply.usage or Usage(), reply.cost, reply.latency_ms)
-        if reply.layer in {"rule:stop", "rule:bye"}:
+        self.store.maintain(days)
+        query = q if days > 0 else None
+        if request_id is not None:
+            self.store.finish_request(request_id, query, reply.layer, reply.latency_ms)
+        else:
+            self.store.log_request(query, reply.layer, reply.model, reply.usage or Usage(), reply.cost, reply.latency_ms)
+        if reply.layer in {"rule:stop", "rule:bye", "rule:forget"}:
+            self._forgot_at = self.store.kv_get("forgot_at")
             self.history.clear()
             self.observations.clear()
             self.intents.ctx = DialogContext()
@@ -132,7 +147,7 @@ class Assistant:
             self.observations = (self.observations + list(reply.observations))[-12:]
         return reply
 
-    def _route(self, raw: str, q: str, on_text=None, before_tool=None, continuation=None) -> Reply:
+    def _route(self, raw: str, q: str, on_text=None, before_tool=None, continuation=None, record_step=None) -> Reply:
         if isinstance(continuation, Clarification) and continuation.light_settings is not None:
             if before_tool:
                 before_tool("set_light")
@@ -143,9 +158,11 @@ class Assistant:
             return Reply(output, "rule:light", tools_used=["set_light"],
                          observations=(f"Свет {raw}: {output}",))
         use_history = continuation.use_history if isinstance(continuation, Clarification) else continuation
+        # Явное «включи песню» важнее слов из названия, например «Ветер».
+        explicit_music = music_request(raw, configured=False, home_request=False)
         # 1. Правила и локальные инструменты
         try:
-            hit = None if use_history else self.intents.match(q)
+            hit = None if use_history or explicit_music is not None else self.intents.match(q)
         except Interrupted:
             raise
         except Exception:
@@ -157,7 +174,8 @@ class Assistant:
             if hit.intent == "clear_cache":
                 check_cancelled()
                 n = self.store.clear_answers()
-                return Reply(f"Очистил кэш, удалено ответов: {n}.", "rule:clear_cache")
+                self.intents.ctx.last_answer = f"Очистил кэш, удалено ответов: {n}."
+                return Reply(self.intents.ctx.last_answer, "rule:clear_cache")
             return Reply(hit.text, f"rule:{hit.intent}", speak=hit.speak, clarification=hit.clarification)
 
         if not use_history:
@@ -179,7 +197,7 @@ class Assistant:
         home_enabled = self.toolbox.home or self.toolbox.room_temperature_available
         history = self._history(q)
         cacheable = (
-            not continuation and (self._owner is None or not history)
+            not continuation and not self.store.facts() and (self._owner is None or not history)
             and self._cacheable(q) and not (home_enabled and is_home_request(q))
         )
         if cacheable:
@@ -204,7 +222,7 @@ class Assistant:
                 note += self._search_note(raw)
             res = self.brain.ask(
                 raw, tier, history, note, allow_escalate=not over_budget,
-                on_text=on_text, before_tool=before_tool,
+                on_text=on_text, before_tool=before_tool, record_step=record_step,
             )
             if searched:
                 res.tools_used.insert(0, "web_search")
@@ -215,7 +233,13 @@ class Assistant:
             return Reply(_error_text(e), "error")
 
         self.intents.ctx.last_answer = res.text
-        if cacheable and not res.clarification and not set(res.tools_used) & Toolbox.VOLATILE and len(res.text) > 2:
+        if res.budget_blocked:
+            return Reply(res.text, "budget", cost=res.cost, usage=res.usage, tools_used=res.tools_used)
+        if res.tool_failed:
+            return Reply(res.text, f"llm:{res.tier}", res.model, res.cost, usage=res.usage,
+                         tools_used=res.tools_used, tool_failed=True)
+        if (cacheable and not history and not res.clarification and len(res.text) > 2
+                and not set(res.tools_used) & Toolbox.VOLATILE):
             self.store.put_answer(q, res.text, res.model, self.cfg["cache"]["answer_ttl_hours"] * 3600)
         layer = f"llm:{res.tier}" + ("↑" if res.escalated else "")
         changed_state = bool(set(res.tools_used) & {"set_light", "set_timer", "set_volume", "remember_fact", "play_music"})
